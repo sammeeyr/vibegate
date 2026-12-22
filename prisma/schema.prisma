@@ -1,0 +1,274 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum ScanMode {
+  REPO
+  URL_PASSIVE
+  URL_ACTIVE
+}
+
+enum ScanStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+  TIMED_OUT
+}
+
+enum ReportTier {
+  FULL
+  SUMMARY
+}
+
+enum Severity {
+  CRITICAL
+  HIGH
+  MEDIUM
+  LOW
+  INFO
+}
+
+enum Confidence {
+  CONFIRMED
+  LIKELY
+  POSSIBLE
+}
+
+enum VerificationMethod {
+  DNS_TXT
+  META_TAG
+  WELL_KNOWN
+  OAUTH
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  GRACE
+  CANCELED
+  EXPIRED
+}
+
+enum PaymentStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  REFUNDED
+}
+
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  emailVerified DateTime?
+  name          String?
+  image         String?
+  passwordHash  String?
+  isAdmin       Boolean   @default(false)
+  isSuspended   Boolean   @default(false)
+  termsAcceptedAt DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  accounts      Account[]
+  sessions      Session[]
+  targets       Target[]
+  scans         Scan[]
+  payments      Payment[]
+  subscriptions Subscription[]
+  auditLogs     AuditLog[]
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model IpUsage {
+  id        String   @id @default(cuid())
+  ipHash    String   @unique
+  scanCount Int      @default(0)
+  lastScanAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Target {
+  id                 String              @id @default(cuid())
+  userId             String
+  normalizedUrl      String
+  targetHash         String
+  isRepo             Boolean             @default(false)
+  isVerified         Boolean             @default(false)
+  verificationMethod VerificationMethod?
+  verificationToken  String?
+  verifiedAt         DateTime?
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  user  User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  scans Scan[]
+
+  @@unique([userId, targetHash])
+  @@index([targetHash])
+}
+
+model Scan {
+  id          String     @id @default(cuid())
+  userId      String
+  targetId    String
+  mode        ScanMode
+  status      ScanStatus @default(QUEUED)
+  reportTier  ReportTier @default(SUMMARY)
+  riskScore   Int?
+  counted     Boolean    @default(false)
+  errorCode   String?
+  startedAt   DateTime?
+  completedAt DateTime?
+  expiresAt   DateTime?  // Raw evidence deleted after 30 days
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  target    Target     @relation(fields: [targetId], references: [id], onDelete: Cascade)
+  findings  Finding[]
+  report    Report?
+  fixPhases FixPhase[]
+
+  @@index([userId, createdAt])
+  @@index([targetId, createdAt])
+}
+
+model Finding {
+  id               String     @id @default(cuid())
+  scanId           String
+  checkId          String     // e.g. EXP-01, HDR-01, REP-S
+  title            String
+  severity         Severity
+  confidence       Confidence
+  category         String
+  location         String     // URL or file:line
+  redactedEvidence String     // First 4 chars + hash; never raw secrets
+  createdAt        DateTime   @default(now())
+
+  scan Scan @relation(fields: [scanId], references: [id], onDelete: Cascade)
+
+  @@index([scanId, severity])
+}
+
+model Report {
+  id          String     @id @default(cuid())
+  scanId      String     @unique
+  tier        ReportTier
+  summaryJson Json       // Risk score, counts, categories
+  fullJson    Json?      // Null for SUMMARY tier; never loaded for summary
+  createdAt   DateTime   @default(now())
+
+  scan Scan @relation(fields: [scanId], references: [id], onDelete: Cascade)
+}
+
+model FixPhase {
+  id           String   @id @default(cuid())
+  scanId       String
+  phaseNumber  Int      // 1..5
+  title        String
+  promptText   String   @db.Text
+  createdAt    DateTime @default(now())
+
+  scan Scan @relation(fields: [scanId], references: [id], onDelete: Cascade)
+
+  @@index([scanId, phaseNumber])
+}
+
+model Plan {
+  id            String   @id @default(cuid())
+  code          String   @unique // e.g. "pro_monthly"
+  name          String
+  priceUsdCents Int      // 500 = $5.00
+  priceNgnKobo  Int      // 500000 = NGN 5,000
+  scansPerMonth Int      @default(60)
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+
+  payments      Payment[]
+  subscriptions Subscription[]
+}
+
+model Payment {
+  id                String        @id @default(cuid())
+  userId            String
+  planId            String
+  provider          String        // paystack, flutterwave, monnify, paypal, bank_transfer
+  providerEventId   String?       @unique
+  reference         String        @unique
+  amount            Int
+  currency          String        // USD or NGN
+  status            PaymentStatus @default(PENDING)
+  proofObjectKey    String?       // For manual bank transfer
+  approvedByAdminId String?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  plan Plan @relation(fields: [planId], references: [id])
+
+  @@index([userId, createdAt])
+}
+
+model Subscription {
+  id               String             @id @default(cuid())
+  userId           String
+  planId           String
+  status           SubscriptionStatus @default(ACTIVE)
+  currentPeriodEnd DateTime
+  provider         String
+  providerSubId    String?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  plan Plan @relation(fields: [planId], references: [id])
+
+  @@index([userId, status])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  action    String
+  target    String?
+  ipHash    String?
+  metadata  Json?
+  createdAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+  @@index([action, createdAt])
+}
